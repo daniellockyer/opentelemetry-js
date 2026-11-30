@@ -19,8 +19,16 @@ function wordToHex(w: number): string {
   );
 }
 
+// Random words are taken from a pool refilled in one call, which is much
+// cheaper per word than `Math.random()`.
+const POOL = new Uint32Array(2048);
+let poolIndex = POOL.length;
 function randomWord(): number {
-  return (Math.random() * 4294967296) >>> 0;
+  if (poolIndex === POOL.length) {
+    globalThis.crypto.getRandomValues(POOL);
+    poolIndex = 0;
+  }
+  return POOL[poolIndex++];
 }
 
 /**
