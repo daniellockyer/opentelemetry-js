@@ -155,10 +155,15 @@ export class Tracer implements APITracer {
 
     // Set initial span attributes. The attributes object may have been mutated
     // by the sampler, so we sanitize the merged attributes before setting them.
-    const attrsData2 = cleanAttributes(
-      Object.assign(attributes, samplingResult.attributes),
-      this._spanLimits
-    );
+    const attrsData2 =
+      samplingResult.attributes === undefined &&
+      this._spanLimits.attributeValueLengthLimit === Infinity &&
+      Object.keys(attributes).length <= this._spanLimits.attributeCountLimit
+        ? { attributes, droppedAttributesCount: 0 }
+        : cleanAttributes(
+            Object.assign(attributes, samplingResult.attributes),
+            this._spanLimits
+          );
 
     const span = new SpanImpl({
       resource: this._resource,
