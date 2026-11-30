@@ -130,7 +130,7 @@ export class Tracer implements APITracer {
     let traceState;
     let lazyContext: LazySpanContext | undefined;
     let spanId = '';
-    let traceId = '';
+    let traceId: string;
     if (this._lazyIds) {
       if (parentSpanContext instanceof LazySpanContext) {
         lazyContext = LazySpanContext.child(parentSpanContext);
