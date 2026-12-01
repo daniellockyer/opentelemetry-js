@@ -4,6 +4,7 @@
  */
 
 import type { Context, Link, Attributes, SpanKind } from '@opentelemetry/api';
+import { LazySpanContext } from '../LazySpanContext';
 import { isSpanContextValid, TraceFlags, trace } from '@opentelemetry/api';
 import { globalErrorHandler } from '@opentelemetry/core';
 import { AlwaysOffSampler } from './AlwaysOffSampler';
@@ -51,7 +52,13 @@ export class ParentBasedSampler implements Sampler {
   ): SamplingResult {
     const parentContext = trace.getSpanContext(context);
 
-    if (!parentContext || !isSpanContextValid(parentContext)) {
+    if (
+      !parentContext ||
+      !(
+        parentContext instanceof LazySpanContext ||
+        isSpanContextValid(parentContext)
+      )
+    ) {
       return this._root.shouldSample(
         context,
         traceId,

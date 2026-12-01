@@ -27,6 +27,11 @@ import type { Sampler } from './Sampler';
 import type { IdGenerator } from './IdGenerator';
 import type { Resource } from '@opentelemetry/resources';
 import { TracerMetrics } from './TracerMetrics';
+import { LazySpanContext } from './LazySpanContext';
+import { RandomIdGenerator } from '#platform';
+import { AlwaysOnSampler } from './sampler/AlwaysOnSampler';
+import { AlwaysOffSampler } from './sampler/AlwaysOffSampler';
+import { ParentBasedSampler } from './sampler/ParentBasedSampler';
 import { VERSION } from './version';
 import type { InspectFn, InspectStylizeOptions } from './inspect';
 import {
@@ -43,7 +48,30 @@ const NO_ATTR_LIMITS = {
 /**
  * This class represents a basic tracer.
  */
+/** Whether `sampler` is built from samplers that never read the trace ID. */
+function ignoresTraceId(sampler: Sampler): boolean {
+  if (
+    sampler.constructor === AlwaysOnSampler ||
+    sampler.constructor === AlwaysOffSampler
+  ) {
+    return true;
+  }
+  if (sampler.constructor === ParentBasedSampler) {
+    const s = sampler as unknown as Record<string, Sampler>;
+    return (
+      ignoresTraceId(s._root) &&
+      ignoresTraceId(s._remoteParentSampled) &&
+      ignoresTraceId(s._remoteParentNotSampled) &&
+      ignoresTraceId(s._localParentSampled) &&
+      ignoresTraceId(s._localParentNotSampled)
+    );
+  }
+  return false;
+}
+
 export class Tracer implements APITracer {
+  private readonly _lazyIds: boolean;
+  private readonly _samplerIgnoresTraceId: boolean;
   private readonly _sampler: Sampler;
   private readonly _spanLimits: Required<SpanLimits>;
   private readonly _idGenerator: IdGenerator;
@@ -66,6 +94,8 @@ export class Tracer implements APITracer {
     this._resource = options.resource;
     this._idGenerator = options.idGenerator;
     this._spanProcessor = options.spanProcessor;
+    this._lazyIds = this._idGenerator.constructor === RandomIdGenerator;
+    this._samplerIgnoresTraceId = ignoresTraceId(this._sampler);
 
     const meter = options.meterProvider.getMeter(
       '@opentelemetry/sdk-trace',
@@ -96,18 +126,40 @@ export class Tracer implements APITracer {
     }
 
     const parentSpanContext = parentSpan?.spanContext();
-    const spanId = this._idGenerator.generateSpanId();
     let validParentSpanContext;
-    let traceId;
     let traceState;
-    if (!parentSpanContext || !trace.isSpanContextValid(parentSpanContext)) {
-      // New root span.
-      traceId = this._idGenerator.generateTraceId();
+    let lazyContext: LazySpanContext | undefined;
+    let spanId = '';
+    let traceId: string;
+    if (this._lazyIds) {
+      if (parentSpanContext instanceof LazySpanContext) {
+        lazyContext = LazySpanContext.child(parentSpanContext);
+        traceState = parentSpanContext.traceState;
+        validParentSpanContext = parentSpanContext;
+      } else if (
+        parentSpanContext &&
+        trace.isSpanContextValid(parentSpanContext)
+      ) {
+        lazyContext = LazySpanContext.withTraceId(parentSpanContext.traceId);
+        traceState = parentSpanContext.traceState;
+        validParentSpanContext = parentSpanContext;
+      } else {
+        lazyContext = LazySpanContext.root();
+      }
+      traceId = this._samplerIgnoresTraceId
+        ? (lazyContext.peekTraceId() ?? '')
+        : lazyContext.traceId;
     } else {
-      // New child span.
-      traceId = parentSpanContext.traceId;
-      traceState = parentSpanContext.traceState;
-      validParentSpanContext = parentSpanContext;
+      spanId = this._idGenerator.generateSpanId();
+      if (!parentSpanContext || !trace.isSpanContextValid(parentSpanContext)) {
+        // New root span.
+        traceId = this._idGenerator.generateTraceId();
+      } else {
+        // New child span.
+        traceId = parentSpanContext.traceId;
+        traceState = parentSpanContext.traceState;
+        validParentSpanContext = parentSpanContext;
+      }
     }
 
     const spanKind = options.kind ?? SpanKind.INTERNAL;
@@ -144,7 +196,14 @@ export class Tracer implements APITracer {
       samplingResult.decision === SamplingDecision.RECORD_AND_SAMPLED
         ? TraceFlags.SAMPLED
         : TraceFlags.NONE;
-    const spanContext = { traceId, spanId, traceFlags, traceState };
+    let spanContext;
+    if (lazyContext !== undefined) {
+      lazyContext.traceFlags = traceFlags;
+      lazyContext.traceState = traceState;
+      spanContext = lazyContext;
+    } else {
+      spanContext = { traceId, spanId, traceFlags, traceState };
+    }
     if (samplingResult.decision === SamplingDecision.NOT_RECORD) {
       diag.debug(
         'Recording is off, propagating context in a non-recording span'
@@ -155,10 +214,15 @@ export class Tracer implements APITracer {
 
     // Set initial span attributes. The attributes object may have been mutated
     // by the sampler, so we sanitize the merged attributes before setting them.
-    const attrsData2 = cleanAttributes(
-      Object.assign(attributes, samplingResult.attributes),
-      this._spanLimits
-    );
+    const attrsData2 =
+      samplingResult.attributes === undefined &&
+      this._spanLimits.attributeValueLengthLimit === Infinity &&
+      Object.keys(attributes).length <= this._spanLimits.attributeCountLimit
+        ? { attributes, droppedAttributesCount: 0 }
+        : cleanAttributes(
+            Object.assign(attributes, samplingResult.attributes),
+            this._spanLimits
+          );
 
     const span = new SpanImpl({
       resource: this._resource,

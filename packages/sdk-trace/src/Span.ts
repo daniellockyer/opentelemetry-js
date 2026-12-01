@@ -85,7 +85,6 @@ export class SpanImpl implements Span {
   readonly attributes: Attributes;
   readonly links: Link[] = [];
   readonly events: TimedEvent[] = [];
-  readonly startTime: HrTime;
   readonly resource: Resource;
   readonly instrumentationScope: InstrumentationScope;
 
@@ -98,9 +97,13 @@ export class SpanImpl implements Span {
   status: SpanStatus = {
     code: SpanStatusCode.UNSET,
   };
-  endTime: HrTime = [0, 0];
   private _ended = false;
-  private _duration: HrTime = [-1, -1];
+  // Times are kept in milliseconds and only converted to HrTime when read.
+  private _startTime: HrTime | undefined = undefined;
+  private _startEpochMs = 0;
+  private _endTime: HrTime | undefined = undefined;
+  private _durationMs = -1;
+  private _duration: HrTime | undefined = undefined;
   private readonly _spanProcessor: SpanProcessor;
   private readonly _spanLimits: Required<SpanLimits>;
   private readonly _recordEndMetrics?: () => void;
@@ -131,7 +134,11 @@ export class SpanImpl implements Span {
     this.name = opts.name;
     this.parentSpanContext = opts.parentSpanContext;
     this.kind = opts.kind;
-    this.startTime = this._getTime(opts.startTime ?? now);
+    if (opts.startTime == null) {
+      this._startEpochMs = now;
+    } else {
+      this._startTime = this._getTime(opts.startTime);
+    }
     this.resource = opts.resource;
     this.instrumentationScope = opts.scope;
     this._recordEndMetrics = opts.recordEndMetrics;
@@ -324,16 +331,21 @@ export class SpanImpl implements Span {
       );
       return;
     }
-    this.endTime = this._getTime(endTime);
-    this._duration = hrTimeDuration(this.startTime, this.endTime);
+    if (endTime === undefined && this._startTime === undefined) {
+      // Common case: both times from the monotonic clock, so never negative.
+      this._durationMs = performance.now() - this._performanceStartTime;
+    } else {
+      this._endTime = this._getTime(endTime);
+      this._duration = hrTimeDuration(this.startTime, this._endTime);
+    }
 
-    if (this._duration[0] < 0) {
+    if (this._duration !== undefined && this._duration[0] < 0) {
       diag.warn(
         'Inconsistent start and end time, startTime > endTime. Setting span duration to 0ms.',
         this.startTime,
         this.endTime
       );
-      this.endTime = this.startTime.slice() as HrTime;
+      this._endTime = this.startTime.slice() as HrTime;
       this._duration = [0, 0];
     }
 
@@ -415,7 +427,33 @@ export class SpanImpl implements Span {
     }
   }
 
+  get startTime(): HrTime {
+    if (this._startTime === undefined) {
+      this._startTime = millisToHrTime(this._startEpochMs);
+    }
+    return this._startTime;
+  }
+
+  get endTime(): HrTime {
+    if (this._endTime === undefined) {
+      if (this._durationMs < 0) {
+        return [0, 0];
+      }
+      this._endTime = addHrTimes(
+        this.startTime,
+        millisToHrTime(this._durationMs)
+      );
+    }
+    return this._endTime;
+  }
+
   get duration(): HrTime {
+    if (this._duration === undefined) {
+      if (this._durationMs < 0) {
+        return [-1, -1];
+      }
+      this._duration = hrTimeDuration(this.startTime, this.endTime);
+    }
     return this._duration;
   }
 
@@ -462,7 +500,7 @@ export class SpanImpl implements Span {
       status: this.status,
       startTime: this.startTime,
       endTime: this.endTime,
-      duration: this._duration,
+      duration: this.duration,
       ended: this._ended,
       attributes: this.attributes,
       events: this.events,
