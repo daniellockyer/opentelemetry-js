@@ -106,7 +106,8 @@ export class SpanImpl implements Span {
   private readonly _recordEndMetrics?: () => void;
 
   private readonly _performanceStartTime: number;
-  private readonly _performanceOffset: number;
+  private readonly _startTimeMillis: number;
+  private _performanceOffset: number | undefined;
   private readonly _startTimeProvided: boolean;
 
   /**
@@ -122,8 +123,7 @@ export class SpanImpl implements Span {
 
     this._spanContext = opts.spanContext;
     this._performanceStartTime = performance.now();
-    this._performanceOffset =
-      now - (this._performanceStartTime + performance.timeOrigin);
+    this._startTimeMillis = now;
     this._startTimeProvided = opts.startTime != null;
     this._spanLimits = opts.spanLimits;
     this._spanProcessor = opts.spanProcessor;
@@ -131,7 +131,10 @@ export class SpanImpl implements Span {
     this.name = opts.name;
     this.parentSpanContext = opts.parentSpanContext;
     this.kind = opts.kind;
-    this.startTime = this._getTime(opts.startTime ?? now);
+    this.startTime =
+      opts.startTime == null
+        ? millisToHrTime(now)
+        : this._getTime(opts.startTime);
     this.resource = opts.resource;
     this.instrumentationScope = opts.scope;
     this._recordEndMetrics = opts.recordEndMetrics;
@@ -360,6 +363,9 @@ export class SpanImpl implements Span {
     if (typeof inp === 'number' && inp <= performance.now()) {
       // must be a performance timestamp
       // apply correction and convert to hrtime
+      this._performanceOffset ??=
+        this._startTimeMillis -
+        (this._performanceStartTime + performance.timeOrigin);
       return hrTime(inp + this._performanceOffset);
     }
 

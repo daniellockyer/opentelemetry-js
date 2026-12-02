@@ -154,9 +154,26 @@ describe('Span', () => {
       spanLimits: cheatSpanLimitsFromTracer(tracer),
       spanProcessor: tracer['_spanProcessor'],
     });
-    // @ts-expect-error writing readonly property. performance time origin is mocked to return ms value of [1,1]
+    // performance time origin is mocked to return ms value of [1,1]
     span['_performanceOffset'] = 0;
     span.end(hrTimeToMilliseconds(span.startTime) - 1);
+    assert.ok(hrTimeToNanoseconds(span.duration) >= 0);
+  });
+
+  it('should convert a performance.now() end time to wall-clock time', () => {
+    const span = new SpanImpl({
+      scope: tracer.instrumentationScope,
+      resource: tracer['_resource'],
+      context: ROOT_CONTEXT,
+      spanContext,
+      name,
+      kind: SpanKind.SERVER,
+      spanLimits: cheatSpanLimitsFromTracer(tracer),
+      spanProcessor: tracer['_spanProcessor'],
+    });
+    span.end(performance.now());
+    const endMs = hrTimeToMilliseconds(span.endTime);
+    assert.ok(Math.abs(endMs - Date.now()) < 1000);
     assert.ok(hrTimeToNanoseconds(span.duration) >= 0);
   });
 
@@ -1571,7 +1588,7 @@ describe('Span', () => {
           spanLimits: cheatSpanLimitsFromTracer(tracer),
           spanProcessor: tracer['_spanProcessor'],
         });
-        // @ts-expect-error writing readonly property. performance time origin is mocked to return ms value of [1,1]
+        // performance time origin is mocked to return ms value of [1,1]
         span['_performanceOffset'] = 0;
         assert.strictEqual(span.events.length, 0);
         span.recordException('boom', [0, 123]);
