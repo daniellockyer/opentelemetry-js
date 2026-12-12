@@ -56,6 +56,59 @@ import { parse as forwardedParse } from 'forwarded-parse';
 
 const defaultQueryStringsToRedact = Array.from(DEFAULT_QUERY_STRINGS_TO_REDACT);
 
+function mayNeedQueryRedaction(
+  query: string,
+  paramsToRedact: string[]
+): boolean {
+  if (paramsToRedact.length === 0) {
+    return false;
+  }
+  // Percent-encoded keys (e.g. %73ig) or '+' could match after decoding.
+  if (query.includes('%') || query.includes('+')) {
+    return true;
+  }
+  for (let i = 0; i < paramsToRedact.length; i++) {
+    if (query.includes(paramsToRedact[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if `path` is a simple printable-ASCII origin-form path
+ * (e.g. "/api/v1/users?foo=bar") whose pathname and search match what
+ * `new URL(path, base)` would produce without dot-segment resolution or
+ * percent-encoding.
+ */
+function isSimpleOriginFormPath(path: string): boolean {
+  if (path.length === 0 || path.charCodeAt(0) !== 47 /* '/' */) {
+    return false;
+  }
+  if (path.length > 1 && path.charCodeAt(1) === 47 /* '//' */) {
+    return false;
+  }
+  for (let i = 0; i < path.length; i++) {
+    const c = path.charCodeAt(i);
+    if (
+      c <= 0x20 ||
+      c >= 0x7f ||
+      c === 0x23 /* '#' */ ||
+      c === 0x5c /* '\\' */ ||
+      c === 0x22 /* '"' */ ||
+      c === 0x3c /* '<' */ ||
+      c === 0x3e /* '>' */ ||
+      c === 0x60 /* '`' */
+    ) {
+      return false;
+    }
+    if (c === 0x2e /* '.' */ && path.charCodeAt(i - 1) === 0x2f /* '/' */) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Redacts sensitive query parameters from a query string (without leading '?').
  * Returns the input unchanged if it cannot be parsed.
@@ -80,7 +133,7 @@ export const getAbsoluteUrl = (
   requestUrl: ParsedRequestOptions | null,
   headers: IncomingHttpHeaders | OutgoingHttpHeaders,
   fallbackProtocol = 'http:',
-  redactedQueryParams: string[] = Array.from(DEFAULT_QUERY_STRINGS_TO_REDACT)
+  redactedQueryParams: string[] = defaultQueryStringsToRedact
 ): string => {
   const reqUrlObject = requestUrl || {};
   const protocol = reqUrlObject.protocol || fallbackProtocol;
@@ -102,16 +155,22 @@ export const getAbsoluteUrl = (
     host += `:${port}`;
   }
   // Redact sensitive query parameters
-  if (typeof path === 'string' && path.includes('?')) {
-    try {
-      const parsedUrl = new URL(path, 'http://localhost');
-      const redacted = redactQueryString(
-        parsedUrl.searchParams,
-        redactedQueryParams
-      );
-      path = `${parsedUrl.pathname}?${redacted}`;
-    } catch {
-      // Ignore error, as the path was not a valid URL.
+  if (typeof path === 'string') {
+    const qIdx = path.indexOf('?');
+    if (
+      qIdx !== -1 &&
+      mayNeedQueryRedaction(path.slice(qIdx + 1), redactedQueryParams)
+    ) {
+      try {
+        const parsedUrl = new URL(path, 'http://localhost');
+        const redacted = redactQueryString(
+          parsedUrl.searchParams,
+          redactedQueryParams
+        );
+        path = `${parsedUrl.pathname}?${redacted}`;
+      } catch {
+        // Ignore error, as the path was not a valid URL.
+      }
     }
   }
   const authPart = reqUrlObject.auth ? `${STR_REDACTED}:${STR_REDACTED}@` : '';
@@ -357,11 +416,17 @@ export const getRequestInfo = (
 
     pathname = (options as url.URL).pathname;
     if (!pathname && optionsParsed.path) {
-      try {
-        const parsedUrl = new URL(optionsParsed.path, origin);
-        pathname = parsedUrl.pathname || '/';
-      } catch {
-        pathname = '/';
+      const p = optionsParsed.path;
+      if (isSimpleOriginFormPath(p)) {
+        const qIdx = p.indexOf('?');
+        pathname = qIdx === -1 ? p : p.slice(0, qIdx);
+      } else {
+        try {
+          const parsedUrl = new URL(p, origin);
+          pathname = parsedUrl.pathname || '/';
+        } catch {
+          pathname = '/';
+        }
       }
     }
   }
@@ -734,16 +799,21 @@ function getInfoFromIncomingMessage(
   component: 'http' | 'https',
   request: IncomingMessage,
   logger: DiagLogger
-): { pathname?: string; search?: string; toString: () => string } {
+): { pathname?: string; search?: string } {
+  const reqUrl = request.url ?? '/';
+  if (isSimpleOriginFormPath(reqUrl)) {
+    const qIdx = reqUrl.indexOf('?');
+    if (qIdx === -1) {
+      return { pathname: reqUrl, search: '' };
+    }
+    return { pathname: reqUrl.slice(0, qIdx), search: reqUrl.slice(qIdx) };
+  }
   try {
     if (request.headers.host) {
-      return new URL(
-        request.url ?? '/',
-        `${component}://${request.headers.host}`
-      );
+      return new URL(reqUrl, `${component}://${request.headers.host}`);
     } else {
       const unsafeParsedUrl = new URL(
-        request.url ?? '/',
+        reqUrl,
         // using localhost as a workaround to still use the URL constructor for parsing
         `${component}://localhost`
       );
@@ -752,10 +822,6 @@ function getInfoFromIncomingMessage(
       return {
         pathname: unsafeParsedUrl.pathname,
         search: unsafeParsedUrl.search,
-        toString: function () {
-          // we cannot use the result of unsafeParsedUrl.toString as it's potentially wrong.
-          return unsafeParsedUrl.pathname + unsafeParsedUrl.search;
-        },
       };
     }
   } catch (e) {
@@ -812,11 +878,11 @@ export const getIncomingRequestAttributes = (
 
   if (parsedUrl.search) {
     // Remove leading '?' from URL search (https://developer.mozilla.org/en-US/docs/Web/API/URL/search).
+    const rawQuery = parsedUrl.search.slice(1);
     const paramsToRedact = redactedQueryParams ?? defaultQueryStringsToRedact;
-    attributes[ATTR_URL_QUERY] = redactQueryString(
-      new URLSearchParams(parsedUrl.search.slice(1)),
-      paramsToRedact
-    );
+    attributes[ATTR_URL_QUERY] = mayNeedQueryRedaction(rawQuery, paramsToRedact)
+      ? redactQueryString(new URLSearchParams(rawQuery), paramsToRedact)
+      : rawQuery;
   }
 
   if (remoteClientAddress != null) {
