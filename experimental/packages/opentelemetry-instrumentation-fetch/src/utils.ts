@@ -237,7 +237,7 @@ const STR_REDACTED = 'REDACTED';
  * This is the list from the URL semantic conventions.
  * @see https://opentelemetry.io/docs/specs/semconv/registry/attributes/url/
  */
-const DEFAULT_QUERY_STRINGS_TO_REDACT: readonly string[] = [
+const DEFAULT_QUERY_STRINGS_TO_REDACT: ReadonlySet<string> = new Set([
   'sig',
   'Signature',
   'AWSAccessKeyId',
@@ -245,9 +245,12 @@ const DEFAULT_QUERY_STRINGS_TO_REDACT: readonly string[] = [
   'X-Amz-Signature',
   'X-Amz-Credential',
   'X-Amz-Security-Token',
-];
+]);
 
 function decodeQueryKey(key: string): string {
+  if (!key.includes('%') && !key.includes('+')) {
+    return key;
+  }
   try {
     return decodeURIComponent(key.replace(/\+/g, ' '));
   } catch {
@@ -263,6 +266,10 @@ function decodeQueryKey(key: string): string {
  * @param url absolute URL
  */
 export function redactUrl(url: string): string {
+  if (!url.includes('?') && !url.includes('@')) {
+    return url;
+  }
+
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(url);
@@ -279,21 +286,20 @@ export function redactUrl(url: string): string {
   }
 
   if (parsedUrl.search.length > 1) {
+    const rawSearch = parsedUrl.search.slice(1);
+    const parts = rawSearch.split('&');
     let queryRedacted = false;
-    const pairs = parsedUrl.search
-      .slice(1)
-      .split('&')
-      .map(pair => {
-        const separator = pair.indexOf('=');
-        const key = separator === -1 ? pair : pair.slice(0, separator);
-        if (DEFAULT_QUERY_STRINGS_TO_REDACT.includes(decodeQueryKey(key))) {
-          queryRedacted = true;
-          return `${key}=${STR_REDACTED}`;
-        }
-        return pair;
-      });
+    for (let i = 0; i < parts.length; i++) {
+      const pair = parts[i];
+      const separator = pair.indexOf('=');
+      const key = separator === -1 ? pair : pair.slice(0, separator);
+      if (DEFAULT_QUERY_STRINGS_TO_REDACT.has(decodeQueryKey(key))) {
+        queryRedacted = true;
+        parts[i] = `${key}=${STR_REDACTED}`;
+      }
+    }
     if (queryRedacted) {
-      parsedUrl.search = `?${pairs.join('&')}`;
+      parsedUrl.search = `?${parts.join('&')}`;
       redacted = true;
     }
   }

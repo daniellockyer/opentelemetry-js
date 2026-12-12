@@ -50,6 +50,11 @@ const OBSERVER_WAIT_TIME_MS = 300;
 
 const hasBrowserPerformanceAPI = typeof PerformanceObserver !== 'undefined';
 
+const HEADERS_SETTER = {
+  set: (h: Headers, k: string, v: unknown) =>
+    h.set(k, typeof v === 'string' ? v : String(v)),
+};
+
 export interface FetchCustomAttributeFunction {
   (
     span: Span,
@@ -143,8 +148,15 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
    * @param span
    * @param response
    */
-  private _addFinalSpanAttributes(span: Span, response: FetchResponse): void {
-    const parsedUrl = web.parseUrl(response.url);
+  private _addFinalSpanAttributes(
+    span: Span,
+    response: FetchResponse,
+    requestParsedUrl?: web.URLLike
+  ): void {
+    const parsedUrl =
+      requestParsedUrl && response.url === requestParsedUrl.href
+        ? requestParsedUrl
+        : web.parseUrl(response.url);
     span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, response.status);
     // TODO: Set server.{address,port} at span creation for sampling decisions
     // (a "SHOULD" requirement in semconv).
@@ -179,16 +191,12 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
       // This mutates `Request.headers` in-place, because it is read-only
       // (per https://developer.mozilla.org/en-US/docs/Web/API/Request/headers),
       // so we cannot (easily) replace it.
-      propagation.inject(context.active(), options.headers, {
-        set: (h, k, v) => h.set(k, typeof v === 'string' ? v : String(v)),
-      });
+      propagation.inject(context.active(), options.headers, HEADERS_SETTER);
     } else {
       // Otherwise, create a new Headers to avoid mutating the caller's
       // possibly re-used headers.
       const headers = new Headers(options.headers);
-      propagation.inject(context.active(), headers, {
-        set: (h, k, v) => h.set(k, typeof v === 'string' ? v : String(v)),
-      });
+      propagation.inject(context.active(), headers, HEADERS_SETTER);
       options.headers = headers;
     }
   }
@@ -303,10 +311,15 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
    * @param spanData
    * @param response
    */
-  private _endSpan(span: Span, spanData: SpanData, response: FetchResponse) {
+  private _endSpan(
+    span: Span,
+    spanData: SpanData,
+    response: FetchResponse,
+    requestParsedUrl?: web.URLLike
+  ) {
     const endTime = core.millisToHrTime(Date.now());
     const performanceEndTime = core.hrTime();
-    this._addFinalSpanAttributes(span, response);
+    this._addFinalSpanAttributes(span, response, requestParsedUrl);
 
     // https://github.com/open-telemetry/semantic-conventions/blob/main/docs/http/http-spans.md#status
     if (response.status >= 400) {
@@ -338,9 +351,10 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
           return original.apply(this, args);
         }
         const self = this;
-        const url = web.parseUrl(
+        const parsedUrl = web.parseUrl(
           args[0] instanceof Request ? args[0].url : String(args[0])
-        ).href;
+        );
+        const url = parsedUrl.href;
 
         // Per the Fetch spec, when fetch() is called with a Request object
         // and a separate init object, the init properties override the
@@ -373,27 +387,37 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
 
         function endSpanOnError(span: Span, error: FetchError) {
           plugin._applyAttributesAfterFetch(span, options, error);
-          plugin._endSpan(span, spanData, {
-            status: error.status || 0,
-            statusText: error.message,
-            url,
-          });
+          plugin._endSpan(
+            span,
+            spanData,
+            {
+              status: error.status || 0,
+              statusText: error.message,
+              url,
+            },
+            parsedUrl
+          );
         }
 
         function endSpanOnSuccess(span: Span, response: Response) {
           plugin._applyAttributesAfterFetch(span, options, response);
           if (response.status >= 200 && response.status < 400) {
-            plugin._endSpan(span, spanData, response);
+            plugin._endSpan(span, spanData, response, parsedUrl);
           } else {
-            plugin._endSpan(span, spanData, {
-              status: response.status,
-              statusText: response.statusText,
-              url,
-            });
+            plugin._endSpan(
+              span,
+              spanData,
+              {
+                status: response.status,
+                statusText: response.statusText,
+                url,
+              },
+              parsedUrl
+            );
           }
         }
 
-        function onSuccess(span: Span, response: Response): Response {
+        function onSuccess(response: Response): Response {
           try {
             // Clone the response and eagerly consume the clone to detect
             // when the body transfer completes.  The original response is
@@ -412,44 +436,54 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
                 reader.read().then(
                   ({ done }) => {
                     if (done) {
-                      endSpanOnSuccess(span, response);
+                      endSpanOnSuccess(createdSpan!, response);
                     } else {
                       read();
                     }
                   },
                   error => {
-                    endSpanOnError(span, error);
+                    endSpanOnError(createdSpan!, error);
                   }
                 );
               };
               read();
             } else {
               // some older browsers don't have .body implemented
-              endSpanOnSuccess(span, response);
+              endSpanOnSuccess(createdSpan!, response);
             }
           } catch (error) {
             // Setup failed (e.g. clone() or getReader() threw).
             // End the span and clean up so _tasksCount doesn't leak.
             plugin._diag.error('Failed to read fetch response body', error);
-            plugin._endSpan(span, spanData, {
-              status: 0,
-              url,
-            });
+            plugin._endSpan(
+              createdSpan!,
+              spanData,
+              {
+                status: 0,
+                url,
+              },
+              parsedUrl
+            );
           }
           return response;
         }
 
-        function onError(span: Span, error: FetchError): never {
+        function onError(error: FetchError): never {
           try {
-            endSpanOnError(span, error);
+            endSpanOnError(createdSpan!, error);
           } catch (e: unknown) {
             // endSpanOnError failed — fall back to ending the span
             // directly so _tasksCount doesn't leak.
             plugin._diag.error('Failed to end span on fetch error', e);
-            plugin._endSpan(span, spanData, {
-              status: error.status || 0,
-              url,
-            });
+            plugin._endSpan(
+              createdSpan!,
+              spanData,
+              {
+                status: error.status || 0,
+                url,
+              },
+              parsedUrl
+            );
           }
 
           throw error;
@@ -470,10 +504,7 @@ export class FetchInstrumentation extends InstrumentationBase<FetchInstrumentati
                 self,
                 options instanceof Request ? [options] : [url, options]
               )
-              .then(
-                onSuccess.bind(self, createdSpan),
-                onError.bind(self, createdSpan)
-              );
+              .then(onSuccess, onError);
           }
         );
       };
