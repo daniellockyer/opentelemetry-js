@@ -560,38 +560,40 @@ function parseHostHeader(
   hostHeader: string,
   proto?: string
 ): { host: string; port?: string } {
-  const parts = hostHeader.split(':');
+  const firstColon = hostHeader.indexOf(':');
 
-  // no semicolon implies ipv4 dotted syntax or host name without port
+  // no colon implies ipv4 dotted syntax or host name without port
   // x.x.x.x
   // example.com
-  if (parts.length === 1) {
+  if (firstColon === -1) {
     if (proto === 'http') {
-      return { host: parts[0], port: '80' };
+      return { host: hostHeader, port: '80' };
     }
 
     if (proto === 'https') {
-      return { host: parts[0], port: '443' };
+      return { host: hostHeader, port: '443' };
     }
 
-    return { host: parts[0] };
+    return { host: hostHeader };
   }
 
-  // single semicolon implies ipv4 dotted syntax or host name with port
+  const lastColon = hostHeader.lastIndexOf(':');
+
+  // single colon implies ipv4 dotted syntax or host name with port
   // x.x.x.x:yyyy
   // example.com:yyyy
-  if (parts.length === 2) {
+  if (firstColon === lastColon) {
     return {
-      host: parts[0],
-      port: parts[1],
+      host: hostHeader.slice(0, firstColon),
+      port: hostHeader.slice(firstColon + 1),
     };
   }
 
-  // more than 2 parts implies ipv6 syntax with multiple colons
+  // more than one colon implies ipv6 syntax
   // [x:x:x:x:x:x:x:x]
   // [x:x:x:x:x:x:x:x]:yyyy
-  if (parts[0].startsWith('[')) {
-    if (parts[parts.length - 1].endsWith(']')) {
+  if (hostHeader.charCodeAt(0) === 91 /* '[' */) {
+    if (hostHeader.charCodeAt(hostHeader.length - 1) === 93 /* ']' */) {
       if (proto === 'http') {
         return { host: hostHeader, port: '80' };
       }
@@ -599,10 +601,10 @@ function parseHostHeader(
       if (proto === 'https') {
         return { host: hostHeader, port: '443' };
       }
-    } else if (parts[parts.length - 2].endsWith(']')) {
+    } else if (hostHeader.charCodeAt(lastColon - 1) === 93 /* ']' */) {
       return {
-        host: parts.slice(0, -1).join(':'),
-        port: parts[parts.length - 1],
+        host: hostHeader.slice(0, lastColon),
+        port: hostHeader.slice(lastColon + 1),
       };
     }
   }
